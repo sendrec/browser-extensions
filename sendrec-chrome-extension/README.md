@@ -44,6 +44,7 @@ A Chrome/Chromium browser extension for recording your screen and uploading dire
 4. Click **Start** to begin recording
 5. Use **Pause** to temporarily pause, **Stop** to finish
 6. The recording automatically uploads and provides a share link
+7. If the upload fails, the popup keeps the recording until you close the browser, so you can try again, download it or discard it
 
 ## Configuration
 

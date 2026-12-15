@@ -16,6 +16,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   const resultDiv = document.getElementById('result');
   const shareLink = document.getElementById('share-link');
   const btnCopyLink = document.getElementById('btn-copy-link');
+  const failedDiv = document.getElementById('failed');
+  const btnRetry = document.getElementById('btn-retry');
+  const btnDiscard = document.getElementById('btn-discard');
+  const downloadScreen = document.getElementById('download-screen');
+  const downloadWebcam = document.getElementById('download-webcam');
   const notConfigured = document.getElementById('not-configured');
   const openOptions = document.getElementById('open-options');
   const btnSettings = document.getElementById('btn-settings');
@@ -132,6 +137,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateUI(response);
   });
 
+  btnRetry.addEventListener('click', async () => {
+    updateUI(await browser.runtime.sendMessage({ type: 'RETRY_UPLOAD' }));
+  });
+
+  // The second click confirms: this deletes the only copy.
+  btnDiscard.addEventListener('click', async () => {
+    if (!btnDiscard.dataset.confirming) {
+      btnDiscard.dataset.confirming = 'true';
+      btnDiscard.textContent = 'Click again to delete it';
+      return;
+    }
+    updateUI(await browser.runtime.sendMessage({ type: 'DISCARD_RECORDING' }));
+  });
+
   btnCopyLink.addEventListener('click', () => {
     const link = shareLink.href;
     navigator.clipboard.writeText(link).then(() => {
@@ -151,6 +170,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!state) return;
 
     clearInterval(timerInterval);
+
+    failedDiv.classList.toggle('hidden', !state.failedTake);
+    delete btnDiscard.dataset.confirming;
+    btnDiscard.textContent = 'Discard';
+    if (state.failedTake) {
+      downloadScreen.href = state.failedTake.screenUrl;
+      downloadWebcam.href = state.failedTake.webcamUrl || '';
+      downloadWebcam.classList.toggle('hidden', !state.failedTake.webcamUrl);
+    }
 
     switch (state.status) {
       case 'idle':
@@ -235,7 +263,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       case 'error':
         statusIndicator.className = 'indicator idle';
         statusText.textContent = state.error || 'Error';
-        btnStart.classList.remove('hidden');
+        btnStart.classList.toggle('hidden', Boolean(state.failedTake));
         btnPause.classList.add('hidden');
         btnStop.classList.add('hidden');
         btnStart.disabled = false;

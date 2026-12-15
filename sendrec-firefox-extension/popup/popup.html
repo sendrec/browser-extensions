@@ -63,6 +63,14 @@
         <p id="upload-text">Uploading...</p>
       </div>
 
+      <div id="failed" class="result result-failed hidden">
+        <p>Your recording is kept until you close the browser.</p>
+        <button id="btn-retry" class="btn btn-small">Try again</button>
+        <a id="download-screen" download="recording.webm">Download recording</a>
+        <a id="download-webcam" download="camera.webm">Download camera</a>
+        <button id="btn-discard" class="btn btn-small btn-discard">Discard</button>
+      </div>
+
       <div id="result" class="result hidden">
         <p>Recording uploaded!</p>
         <a id="share-link" href="#" target="_blank">Open in SendRec</a>

@@ -11,6 +11,12 @@
     statusEl.textContent = '';
 
     try {
+      // Starting over would drop the recording the background page still holds.
+      const state = await browser.runtime.sendMessage({ type: 'GET_STATE' });
+      if (['recording', 'paused', 'uploading'].includes(state.status) || state.failedTake) {
+        throw new Error('Another recording is not finished yet. Open the SendRec popup to finish it.');
+      }
+
       const includesScreen = options.source === 'screen' || options.source === 'tab';
       let capturedScreenStream = null;
       let capturedMicStream = null;

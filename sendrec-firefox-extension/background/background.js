@@ -9,10 +9,16 @@ let recordingState = {
   elapsed: 0,
   progress: 0,
   shareUrl: null,
-  error: null
+  error: null,
+  failedTake: null // download URLs of a recording whose upload failed
 };
 
 let captureTabId = null;
+let organizationId = null;
+
+// A recording whose upload failed. This is the only copy, so it stays until it
+// is uploaded or the user discards it.
+let failedTake = null;
 
 browser.runtime.onMessage.addListener((msg, sender) => {
   switch (msg.type) {
@@ -28,6 +34,21 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
     case 'STOP_RECORDING':
       return stopRecording();
+
+    case 'RETRY_UPLOAD':
+      if (recordingState.failedTake) {
+        uploadTake(failedTake);
+      }
+      return Promise.resolve(getPublicState());
+
+    case 'DISCARD_RECORDING':
+      if (recordingState.failedTake) {
+        dropFailedTake();
+        recordingState.status = 'idle';
+        recordingState.error = null;
+        broadcastState();
+      }
+      return Promise.resolve(getPublicState());
   }
 });
 
@@ -39,7 +60,8 @@ function getPublicState() {
     elapsed: recordingState.elapsed,
     progress: recordingState.progress,
     shareUrl: recordingState.shareUrl,
-    error: recordingState.error
+    error: recordingState.error,
+    failedTake: recordingState.failedTake
   };
 }
 
@@ -51,6 +73,9 @@ function broadcastState() {
   if (state.status === 'recording' || state.status === 'paused') {
     browser.browserAction.setBadgeText({ text: state.status === 'paused' ? '⏸' : 'REC' });
     browser.browserAction.setBadgeBackgroundColor({ color: '#e53e3e' });
+  } else if (state.failedTake) {
+    browser.browserAction.setBadgeText({ text: '!' });
+    browser.browserAction.setBadgeBackgroundColor({ color: '#e53e3e' });
   } else {
     browser.browserAction.setBadgeText({ text: '' });
   }
@@ -60,6 +85,7 @@ function broadcastState() {
 // Recording is done in the capture tab; this just manages state.
 function startRecordingSession(options, sourceTabId) {
   captureTabId = sourceTabId || null;
+  organizationId = options.organizationId || null;
 
   recordingState = {
     status: 'recording',
@@ -69,7 +95,8 @@ function startRecordingSession(options, sourceTabId) {
     elapsed: 0,
     progress: 0,
     shareUrl: null,
-    error: null
+    error: null,
+    failedTake: null
   };
   broadcastState();
 }
@@ -112,17 +139,52 @@ async function handleRecordingBlobs(screenBlob, webcamBlob) {
     return;
   }
 
-  const mimeType = screenBlob.type || 'video/webm';
-
-  try {
-    await uploadToSendRec(screenBlob, webcamBlob, mimeType);
-  } catch (err) {
-    recordingState.status = 'error';
-    recordingState.error = err.message;
-    broadcastState();
-  }
+  // The blobs belong to the capture tab and become unusable once it closes, so
+  // wrap them in blobs of this page. That copies no data.
+  await uploadTake({
+    screenBlob: new Blob([screenBlob], { type: screenBlob.type }),
+    webcamBlob: webcamBlob && new Blob([webcamBlob], { type: webcamBlob.type }),
+    mimeType: screenBlob.type || 'video/webm',
+    duration: recordingState.elapsed || 1,
+    organizationId
+  });
 
   cleanup();
+}
+
+async function uploadTake(take) {
+  recordingState.status = 'uploading';
+  recordingState.progress = 0;
+  recordingState.error = null;
+  recordingState.failedTake = null;
+  broadcastState();
+
+  try {
+    recordingState.shareUrl = await uploadToSendRec(take);
+    recordingState.progress = 100;
+    recordingState.status = 'done';
+    dropFailedTake();
+  } catch (err) {
+    if (!failedTake) {
+      failedTake = {
+        ...take,
+        screenUrl: URL.createObjectURL(take.screenBlob),
+        webcamUrl: take.webcamBlob && URL.createObjectURL(take.webcamBlob)
+      };
+    }
+    recordingState.status = 'error';
+    recordingState.error = err.message;
+    recordingState.failedTake = { screenUrl: failedTake.screenUrl, webcamUrl: failedTake.webcamUrl };
+  }
+  broadcastState();
+}
+
+function dropFailedTake() {
+  recordingState.failedTake = null;
+  if (!failedTake) return;
+  URL.revokeObjectURL(failedTake.screenUrl);
+  if (failedTake.webcamUrl) URL.revokeObjectURL(failedTake.webcamUrl);
+  failedTake = null;
 }
 
 function pauseRecording() {
@@ -257,15 +319,27 @@ function getUploadTimeout(fileSizeBytes) {
   return Math.min(Math.max(estimatedMs, 180000), 28 * 60 * 1000);
 }
 
-async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
+// Asked for again before each step that needs it: the access token lasts 15
+// minutes, and an upload can take longer.
+async function getApiAccess(organizationId) {
   const config = await getAuthConfig();
   if (!config || !config.serverUrl || !config.accessToken) {
     throw new Error(config?.error || 'Not signed in. Open extension settings to sign in.');
   }
 
-  const serverUrl = config.serverUrl.replace(/\/$/, '');
-  const token = config.accessToken;
-  const duration = recordingState.elapsed || 1;
+  const headers = {
+    'Authorization': `Bearer ${config.accessToken}`,
+    'Content-Type': 'application/json'
+  };
+  if (organizationId) {
+    headers['X-Organization-Id'] = organizationId;
+  }
+  return { serverUrl: config.serverUrl.replace(/\/$/, ''), headers };
+}
+
+// Returns the share link.
+async function uploadToSendRec({ screenBlob, webcamBlob, mimeType, duration, organizationId }) {
+  const { serverUrl, headers } = await getApiAccess(organizationId);
 
   const body = {
     title: `Recording ${new Date().toLocaleString()}`,
@@ -283,18 +357,10 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
   recordingState.progress = 10;
   broadcastState();
 
-  const createHeaders = {
-    'Authorization': `Bearer ${token}`,
-    'Content-Type': 'application/json'
-  };
-  if (config.organizationId) {
-    createHeaders['X-Organization-Id'] = config.organizationId;
-  }
-
   const createRes = await fetchWithTimeout(`${serverUrl}/api/videos`, {
     method: 'POST',
     credentials: 'include',
-    headers: createHeaders,
+    headers,
     body: JSON.stringify(body)
   }, 30000, 'Create video request');
 
@@ -304,14 +370,29 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
   }
 
   const videoData = await createRes.json();
-  const { id, uploadUrl, shareToken } = videoData;
+  try {
+    await sendFiles(videoData, body, screenBlob, webcamBlob);
+    await finalizeVideo(serverUrl, videoData.id, organizationId);
+  } catch (err) {
+    // A retry creates a new video, so take this one out of the library.
+    fetchWithTimeout(`${serverUrl}/api/videos/${videoData.id}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers
+    }, 30000, 'Delete video request').catch(() => {});
+    throw err;
+  }
 
+  return `${serverUrl}/watch/${videoData.shareToken}`;
+}
+
+async function sendFiles(videoData, body, screenBlob, webcamBlob) {
   // Step 2: Upload screen recording
   recordingState.progress = 30;
   broadcastState();
 
   const uploadRes = await putBlobWithStallDetection(
-    uploadUrl,
+    videoData.uploadUrl,
     screenBlob,
     body.contentType,
     getUploadTimeout(screenBlob.size),
@@ -350,15 +431,15 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
 
   recordingState.progress = 90;
   broadcastState();
+}
 
-  // Step 3: Mark as ready
+// Step 3: Mark as ready
+async function finalizeVideo(serverUrl, id, organizationId) {
+  const { headers } = await getApiAccess(organizationId);
   const finalizeRes = await fetchWithTimeout(`${serverUrl}/api/videos/${id}`, {
     method: 'PATCH',
     credentials: 'include',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
+    headers,
     body: JSON.stringify({ status: 'ready' })
   }, 30000, 'Finalize video request');
 
@@ -366,12 +447,6 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
     const errText = await finalizeRes.text().catch(() => '');
     throw new Error(`Failed to finalize video: ${finalizeRes.status} ${errText}`);
   }
-
-  // Done
-  recordingState.progress = 100;
-  recordingState.status = 'done';
-  recordingState.shareUrl = `${serverUrl}/watch/${shareToken}`;
-  broadcastState();
 }
 
 // --- Auth token management ---
