@@ -91,6 +91,7 @@ The password is not stored directly. The extensions store a session token locall
 ## Development Notes
 
 - There is no build step in this repository; both extensions are loaded directly from source.
+- Run the tests with `node --test tests/*.test.js` (no dependencies to install).
 - Version numbers and browser permissions are defined in each extension's `manifest.json`.
 - Browser-specific behavior should be implemented inside the respective extension folder rather than trying to fully unify the code paths.
 

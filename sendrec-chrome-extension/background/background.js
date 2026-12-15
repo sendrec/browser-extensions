@@ -10,64 +10,91 @@ let recordingState = {
   progress: 0,
   shareUrl: null,
   error: null,
-  mediaRecorder: null,
-  recordedChunks: [],
-  webcamChunks: [],
-  stream: null,
-  webcamStream: null
+  failedTake: null // download URLs of a recording whose upload failed
 };
 
-// We use an offscreen document to access MediaRecorder in MV3
-let offscreenDocReady = false;
+// Chrome stops this worker after about 30 seconds without events, also in the
+// middle of a recording, so the state is saved and read back on the next start.
+// It only means something while the offscreen document that records is alive.
+const restored = (async () => {
+  const saved = await chrome.storage.session.get('recordingState');
+  if (saved.recordingState && await hasOffscreenDocument()) {
+    recordingState = saved.recordingState;
+  }
+})();
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  restored.then(() => handleMessage(msg)).then(sendResponse);
+  return true; // async
+});
+
+function handleMessage(msg) {
   switch (msg.type) {
     case 'GET_STATE':
-      sendResponse(getPublicState());
-      return false;
+      return getPublicState();
 
     case 'GET_CONFIG':
-      getAuthConfig().then(config => sendResponse(config));
-      return true;
+      return getAuthConfig();
 
     case 'START_RECORDING':
-      startRecording(msg.options).then(state => sendResponse(state));
-      return true; // async
+      return startRecording(msg.options);
 
     case 'PAUSE_RECORDING':
       pauseRecording();
-      sendResponse(getPublicState());
-      return false;
+      return getPublicState();
 
     case 'STOP_RECORDING':
-      stopRecording().then(state => sendResponse(state));
-      return true;
+      return stopRecording();
+
+    case 'RETRY_UPLOAD':
+      if (recordingState.failedTake) {
+        recordingState.status = 'uploading';
+        recordingState.progress = 0;
+        recordingState.error = null;
+        recordingState.failedTake = null;
+        broadcastState();
+        chrome.runtime.sendMessage({ type: 'OFFSCREEN_RETRY', target: 'offscreen' }).catch(() => {});
+      }
+      return getPublicState();
+
+    case 'DISCARD_RECORDING':
+      if (recordingState.failedTake) {
+        recordingState.status = 'idle';
+        recordingState.error = null;
+        recordingState.failedTake = null;
+        broadcastState();
+        chrome.runtime.sendMessage({ type: 'OFFSCREEN_DISCARD', target: 'offscreen' }).catch(() => {});
+      }
+      return getPublicState();
 
     case 'OFFSCREEN_UPLOAD_PROGRESS':
+      // Also the first sign of an upload after "Stop sharing" in the browser.
+      recordingState.status = 'uploading';
       recordingState.progress = msg.progress;
       broadcastState();
-      return false;
+      return;
 
     case 'OFFSCREEN_RECORDING_STARTED':
       recordingState.status = 'recording';
       recordingState.startTime = Date.now();
       broadcastState();
-      return false;
+      return;
 
     case 'OFFSCREEN_UPLOAD_DONE':
       recordingState.progress = 100;
       recordingState.status = 'done';
       recordingState.shareUrl = msg.shareUrl;
       broadcastState();
-      return false;
+      return;
 
     case 'OFFSCREEN_UPLOAD_ERROR':
       recordingState.status = 'error';
       recordingState.error = msg.error;
+      recordingState.failedTake = msg.failedTake || null;
       broadcastState();
-      return false;
+      return;
   }
-});
+}
 
 function getPublicState() {
   return {
@@ -77,11 +104,13 @@ function getPublicState() {
     elapsed: recordingState.elapsed,
     progress: recordingState.progress,
     shareUrl: recordingState.shareUrl,
-    error: recordingState.error
+    error: recordingState.error,
+    failedTake: recordingState.failedTake
   };
 }
 
 function broadcastState() {
+  chrome.storage.session.set({ recordingState });
   const state = getPublicState();
   chrome.runtime.sendMessage({ type: 'STATE_UPDATE', state }).catch(() => {});
 
@@ -89,12 +118,20 @@ function broadcastState() {
   if (state.status === 'recording' || state.status === 'paused') {
     chrome.action.setBadgeText({ text: state.status === 'paused' ? '⏸' : 'REC' });
     chrome.action.setBadgeBackgroundColor({ color: '#e53e3e' });
+  } else if (state.failedTake) {
+    chrome.action.setBadgeText({ text: '!' });
+    chrome.action.setBadgeBackgroundColor({ color: '#e53e3e' });
   } else {
     chrome.action.setBadgeText({ text: '' });
   }
 }
 
 async function startRecording(options) {
+  // Starting over would drop the recording the offscreen document still holds.
+  if (['recording', 'paused', 'uploading'].includes(recordingState.status) || recordingState.failedTake) {
+    return getPublicState();
+  }
+
   try {
     recordingState = {
       status: 'starting',
@@ -105,8 +142,7 @@ async function startRecording(options) {
       progress: 0,
       shareUrl: null,
       error: null,
-      recordedChunks: [],
-      webcamChunks: []
+      failedTake: null
     };
 
     // Create offscreen document for recording
@@ -161,12 +197,15 @@ async function stopRecording() {
   return getPublicState();
 }
 
-async function ensureOffscreenDocument() {
-  const existingContexts = await chrome.runtime.getContexts({
+async function hasOffscreenDocument() {
+  const contexts = await chrome.runtime.getContexts({
     contextTypes: ['OFFSCREEN_DOCUMENT']
   });
+  return contexts.length > 0;
+}
 
-  if (existingContexts.length > 0) return;
+async function ensureOffscreenDocument() {
+  if (await hasOffscreenDocument()) return;
 
   await chrome.offscreen.createDocument({
     url: chrome.runtime.getURL('offscreen/offscreen.html'),

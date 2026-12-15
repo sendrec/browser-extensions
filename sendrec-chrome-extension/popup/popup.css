@@ -375,3 +375,27 @@ body {
 .result a:hover {
   color: var(--color-accent);
 }
+
+.result-failed {
+  background: none;
+  border-color: var(--color-border);
+}
+
+.result-failed p {
+  color: var(--color-text);
+}
+
+.result-failed a {
+  margin-top: 8px;
+  text-decoration: underline;
+}
+
+.btn-discard,
+.btn-discard:hover {
+  background: none;
+  color: var(--color-error);
+}
+
+.result-failed .btn {
+  margin: 0 auto;
+}

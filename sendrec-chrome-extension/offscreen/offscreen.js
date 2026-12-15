@@ -8,6 +8,16 @@ let webcamChunks = [];
 let screenStream = null;
 let webcamStream = null;
 
+// Measured here because the background worker does not live as long as a
+// recording, and does not see "Stop sharing" in the browser.
+let recordedMs = 0;
+let runningSince = null;
+let organizationId = null;
+
+// A recording whose upload failed. This is the only copy, so it stays until it
+// is uploaded or the user discards it.
+let failedTake = null;
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.target !== 'offscreen') return;
 
@@ -24,6 +34,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'OFFSCREEN_STOP':
       handleStop();
       break;
+    case 'OFFSCREEN_RETRY':
+      uploadTake(failedTake);
+      break;
+    case 'OFFSCREEN_DISCARD':
+      dropFailedTake();
+      break;
   }
 });
 
@@ -31,6 +47,7 @@ async function handleStart(options) {
   try {
     screenChunks = [];
     webcamChunks = [];
+    organizationId = options.organizationId || null;
 
     const includesScreen = options.source === 'screen' || options.source === 'tab';
     const includesWebcam = options.webcam;
@@ -85,6 +102,7 @@ async function handleStart(options) {
       };
 
       screenRecorder.start(1000); // Collect data every second
+      startClock();
 
       // Notify background that recording has actually started
       chrome.runtime.sendMessage({ type: 'OFFSCREEN_RECORDING_STARTED' });
@@ -137,6 +155,8 @@ async function handleStart(options) {
         finishRecording();
       };
 
+      startClock();
+
       // Notify background that recording has actually started (webcam-only)
       chrome.runtime.sendMessage({ type: 'OFFSCREEN_RECORDING_STARTED' });
     }
@@ -151,9 +171,21 @@ async function handleStart(options) {
   }
 }
 
+function startClock() {
+  recordedMs = 0;
+  runningSince = Date.now();
+}
+
+function pauseClock() {
+  if (runningSince === null) return;
+  recordedMs += Date.now() - runningSince;
+  runningSince = null;
+}
+
 function handlePause() {
   if (screenRecorder && screenRecorder.state === 'recording') {
     screenRecorder.pause();
+    pauseClock();
   }
   if (webcamRecorder && webcamRecorder.state === 'recording') {
     webcamRecorder.pause();
@@ -163,6 +195,7 @@ function handlePause() {
 function handleResume() {
   if (screenRecorder && screenRecorder.state === 'paused') {
     screenRecorder.resume();
+    runningSince = Date.now();
   }
   if (webcamRecorder && webcamRecorder.state === 'paused') {
     webcamRecorder.resume();
@@ -170,6 +203,7 @@ function handleResume() {
 }
 
 function handleStop() {
+  pauseClock();
   if (screenRecorder && screenRecorder.state !== 'inactive') {
     screenRecorder.stop();
   }
@@ -208,17 +242,39 @@ async function finishRecording() {
     webcamBlob = new Blob(webcamChunks, { type: mimeType });
   }
 
+  const duration = Math.floor(recordedMs / 1000) || 1;
+  cleanup();
+
   // Upload directly from offscreen (avoids message size limits)
+  await uploadTake({ screenBlob, webcamBlob, mimeType, duration, organizationId });
+}
+
+async function uploadTake(take) {
   try {
-    await uploadToSendRec(screenBlob, webcamBlob, mimeType);
+    const shareUrl = await uploadToSendRec(take);
+    dropFailedTake();
+    chrome.runtime.sendMessage({ type: 'OFFSCREEN_UPLOAD_DONE', shareUrl });
   } catch (err) {
+    if (!failedTake) {
+      failedTake = {
+        ...take,
+        screenUrl: URL.createObjectURL(take.screenBlob),
+        webcamUrl: take.webcamBlob && URL.createObjectURL(take.webcamBlob)
+      };
+    }
     chrome.runtime.sendMessage({
       type: 'OFFSCREEN_UPLOAD_ERROR',
-      error: err.message
+      error: err.message,
+      failedTake: { screenUrl: failedTake.screenUrl, webcamUrl: failedTake.webcamUrl }
     });
   }
+}
 
-  cleanup();
+function dropFailedTake() {
+  if (!failedTake) return;
+  URL.revokeObjectURL(failedTake.screenUrl);
+  if (failedTake.webcamUrl) URL.revokeObjectURL(failedTake.webcamUrl);
+  failedTake = null;
 }
 
 function cleanup() {
@@ -320,18 +376,27 @@ function getUploadTimeout(fileSizeBytes) {
   return Math.min(Math.max(estimatedMs, 180000), 28 * 60 * 1000);
 }
 
-async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
+// Asked for again before each step that needs it: the access token lasts 15
+// minutes, and an upload can take longer.
+async function getApiAccess(organizationId) {
   const config = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' });
   if (!config || !config.serverUrl || !config.accessToken) {
     throw new Error(config?.error || 'Not signed in. Open extension settings to sign in.');
   }
 
-  const serverUrl = config.serverUrl.replace(/\/$/, '');
-  const token = config.accessToken;
+  const headers = {
+    'Authorization': `Bearer ${config.accessToken}`,
+    'Content-Type': 'application/json'
+  };
+  if (organizationId) {
+    headers['X-Organization-Id'] = organizationId;
+  }
+  return { serverUrl: config.serverUrl.replace(/\/$/, ''), headers };
+}
 
-  // Get duration from background
-  const stateRes = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
-  const duration = stateRes.elapsed || 1;
+// Returns the share link.
+async function uploadToSendRec({ screenBlob, webcamBlob, mimeType, duration, organizationId }) {
+  const { serverUrl, headers } = await getApiAccess(organizationId);
 
   const body = {
     title: `Recording ${new Date().toLocaleString()}`,
@@ -348,18 +413,10 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
   // Step 1: Create video record
   chrome.runtime.sendMessage({ type: 'OFFSCREEN_UPLOAD_PROGRESS', progress: 10 });
 
-  const createHeaders = {
-    'Authorization': `Bearer ${token}`,
-    'Content-Type': 'application/json'
-  };
-  if (config.organizationId) {
-    createHeaders['X-Organization-Id'] = config.organizationId;
-  }
-
   const createRes = await fetchWithTimeout(`${serverUrl}/api/videos`, {
     method: 'POST',
     credentials: 'include',
-    headers: createHeaders,
+    headers,
     body: JSON.stringify(body)
   }, 30000, 'Create video request');
 
@@ -369,13 +426,28 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
   }
 
   const videoData = await createRes.json();
-  const { id, uploadUrl, shareToken } = videoData;
+  try {
+    await sendFiles(videoData, body, screenBlob, webcamBlob);
+    await finalizeVideo(serverUrl, videoData.id, organizationId);
+  } catch (err) {
+    // A retry creates a new video, so take this one out of the library.
+    fetchWithTimeout(`${serverUrl}/api/videos/${videoData.id}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers
+    }, 30000, 'Delete video request').catch(() => {});
+    throw err;
+  }
 
+  return `${serverUrl}/watch/${videoData.shareToken}`;
+}
+
+async function sendFiles(videoData, body, screenBlob, webcamBlob) {
   // Step 2: Upload screen recording to presigned URL
   chrome.runtime.sendMessage({ type: 'OFFSCREEN_UPLOAD_PROGRESS', progress: 30 });
 
   const uploadRes = await putBlobWithStallDetection(
-    uploadUrl,
+    videoData.uploadUrl,
     screenBlob,
     body.contentType,
     getUploadTimeout(screenBlob.size),
@@ -414,15 +486,15 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
   }
 
   chrome.runtime.sendMessage({ type: 'OFFSCREEN_UPLOAD_PROGRESS', progress: 90 });
+}
 
-  // Step 3: Mark as ready
+// Step 3: Mark as ready
+async function finalizeVideo(serverUrl, id, organizationId) {
+  const { headers } = await getApiAccess(organizationId);
   const finalizeRes = await fetchWithTimeout(`${serverUrl}/api/videos/${id}`, {
     method: 'PATCH',
     credentials: 'include',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
+    headers,
     body: JSON.stringify({ status: 'ready' })
   }, 30000, 'Finalize video request');
 
@@ -432,12 +504,6 @@ async function uploadToSendRec(screenBlob, webcamBlob, mimeType) {
     const errText = await finalizeRes.text().catch(() => '');
     throw new Error(`Failed to finalize video: ${finalizeRes.status} ${errText}`);
   }
-
-  // Done
-  chrome.runtime.sendMessage({
-    type: 'OFFSCREEN_UPLOAD_DONE',
-    shareUrl: `${serverUrl}/watch/${shareToken}`
-  });
 }
 
 function getSupportedMimeType() {
